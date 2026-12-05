@@ -1,0 +1,1332 @@
+import binascii
+import os
+import re
+import subprocess
+import tempfile
+import tkinter as tk
+import webbrowser
+from copy import deepcopy
+from email import policy
+from email.message import EmailMessage
+from email.parser import BytesParser
+from html.parser import HTMLParser
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+
+class HTMLStripper(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.text = []
+
+    def handle_data(self, data):
+        self.text.append(data)
+
+    def get_text(self):
+        return "".join(self.text)
+
+
+class TkHTMLRenderer(HTMLParser):
+    """Renders basic HTML tags directly into a tkinter.Text widget."""
+
+    BLOCK_TAGS = {"p", "div", "br", "tr", "section", "article", "header", "footer"}
+    HEADING_TAGS = {"h1", "h2", "h3", "h4"}
+
+    def __init__(self, text_widget):
+        super().__init__(convert_charrefs=True)
+        self.tw = text_widget
+        self.tag_stack = []
+        self.hidden_depth = 0
+        self.link_counter = 0
+        self.list_depth = 0
+
+    def _active_tags(self):
+        tags = []
+        for t in self.tag_stack:
+            if t in ("b", "strong"):
+                tags.append("bold")
+            elif t in ("i", "em"):
+                tags.append("italic")
+            elif t == "u":
+                tags.append("underline")
+            elif t in ("h1", "h2"):
+                tags.append("h1")
+            elif t in ("h3", "h4"):
+                tags.append("h2")
+            elif t == "blockquote":
+                tags.append("quote")
+            elif t in ("code", "pre"):
+                tags.append("code")
+            elif t.startswith("link_"):
+                tags.append(t)
+        return tuple(tags)
+
+    def _newline(self, count=1):
+        current = self.tw.get("1.0", "end-1c")
+        if not current:
+            return
+        trailing = len(current) - len(current.rstrip("\n"))
+        needed = max(0, count - trailing)
+        if needed > 0:
+            self.tw.insert(tk.END, "\n" * needed)
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if tag in ("script", "style", "head"):
+            self.hidden_depth += 1
+            return
+        if self.hidden_depth:
+            return
+
+        if tag == "br":
+            self.tw.insert(tk.END, "\n")
+            return
+        if tag == "hr":
+            self._newline(1)
+            self.tw.insert(tk.END, "─" * 50 + "\n", ("hr",))
+            return
+        if tag in self.HEADING_TAGS:
+            self._newline(2)
+        elif tag in self.BLOCK_TAGS:
+            self._newline(1)
+        elif tag in ("ul", "ol"):
+            self.list_depth += 1
+            self._newline(1)
+        elif tag == "li":
+            self._newline(1)
+            indent = "  " * max(0, self.list_depth - 1)
+            self.tw.insert(tk.END, f"{indent}• ")
+        elif tag == "a":
+            href = dict(attrs).get("href")
+            if href:
+                self.link_counter += 1
+                link_tag = f"link_{self.link_counter}"
+                self.tw.tag_configure(link_tag, foreground="#0066cc", underline=True)
+                self.tw.tag_bind(
+                    link_tag, "<Button-1>", lambda _e, url=href: webbrowser.open(url)
+                )
+                self.tw.tag_bind(
+                    link_tag, "<Enter>", lambda _e: self.tw.config(cursor="hand2")
+                )
+                self.tw.tag_bind(
+                    link_tag, "<Leave>", lambda _e: self.tw.config(cursor="")
+                )
+                self.tag_stack.append(link_tag)
+                return
+
+        self.tag_stack.append(tag)
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag in ("script", "style", "head") and self.hidden_depth:
+            self.hidden_depth -= 1
+            return
+        if self.hidden_depth:
+            return
+
+        if tag in self.HEADING_TAGS or tag in self.BLOCK_TAGS:
+            self._newline(1)
+        elif tag in ("ul", "ol"):
+            self.list_depth = max(0, self.list_depth - 1)
+            self._newline(1)
+
+        if tag == "a":
+            for i in range(len(self.tag_stack) - 1, -1, -1):
+                if self.tag_stack[i].startswith("link_"):
+                    self.tag_stack.pop(i)
+                    break
+        elif tag in self.tag_stack:
+            for i in range(len(self.tag_stack) - 1, -1, -1):
+                if self.tag_stack[i] == tag:
+                    self.tag_stack.pop(i)
+                    break
+
+    def handle_data(self, data):
+        if self.hidden_depth:
+            return
+        if "pre" not in self.tag_stack:
+            text = " ".join(data.split())
+            if not text:
+                if data and data[0].isspace():
+                    self.tw.insert(tk.END, " ", self._active_tags())
+                return
+            if data[0].isspace():
+                text = " " + text
+            if data[-1].isspace():
+                text = text + " "
+        else:
+            text = data
+
+        self.tw.insert(tk.END, text, self._active_tags())
+
+
+UU_BEGIN_RE = re.compile(r"^begin\s+[0-7]{3}\s+(.+?)\s*$", re.MULTILINE)
+
+
+def decode_uuencode_blocks(text):
+    """Extracts and decodes 'begin 666 filename ... end' blocks from text."""
+    attachments = []
+    cleaned_parts = []
+    pos = 0
+
+    while True:
+        match = UU_BEGIN_RE.search(text, pos)
+        if not match:
+            cleaned_parts.append(text[pos:])
+            break
+
+        cleaned_parts.append(text[pos : match.start()])
+        filename = match.group(1).strip()
+        lines = text[match.end() :].splitlines(keepends=True)
+
+        decoded_chunks = bytearray()
+        consumed_chars = 0
+        ended = False
+
+        for line in lines:
+            consumed_chars += len(line)
+            stripped = line.rstrip("\r\n")
+            if stripped == "end":
+                ended = True
+                break
+            if not stripped or stripped == "`":
+                continue
+
+            length_char = ord(stripped[0])
+            expected_bytes = (length_char - 32) & 0x3F
+            if expected_bytes == 0:
+                continue
+
+            expected_chars = 1 + ((expected_bytes + 2) // 3) * 4
+            padded = stripped.ljust(expected_chars, " ")[:expected_chars]
+
+            try:
+                decoded_chunks.extend(binascii.a2b_uu(padded.encode("ascii")))
+            except binascii.Error:
+                try:
+                    decoded_chunks.extend(binascii.a2b_uu(stripped.encode("ascii")))
+                except binascii.Error:
+                    pass
+
+        if ended and decoded_chunks:
+            attachments.append(
+                {
+                    "filename": os.path.basename(filename) or "uuencoded_file.bin",
+                    "data": bytes(decoded_chunks),
+                    "source": "UUencode",
+                }
+            )
+            pos = match.end() + consumed_chars
+        else:
+            cleaned_parts.append(text[match.start() : match.end()])
+            pos = match.end()
+
+    return "".join(cleaned_parts), attachments
+
+
+class EmlEditorApp:
+    def __init__(self, root):
+        self.root = root
+        self.lang = "en"  # Default language: "en" (English) or "fi" (Finnish)
+        self.root.geometry("1120x740")
+        self.messages = []  # List of dicts: {"path": Path, "message": EmailMessage, "edited": bool}
+        self.current_attachments = []
+        self.current_html = None
+        self.current_text = None
+        self.show_html_var = tk.BooleanVar(value=True)
+        self.edit_body_var = tk.BooleanVar(value=False)
+
+        self._build_ui()
+        self._bind_shortcuts()
+        self.root.after(100, self.select_files)
+
+    def tr(self, key, **kwargs):
+        """Centralized localization dictionary (English + Finnish)."""
+        strings = {
+            "en": {
+                "app_title": "EML Viewer & Editor",
+                "btn_open_files": "Open EML files…",
+                "btn_open_folder": "Open folder…",
+                "btn_save_selected": "Save selected EML…",
+                "btn_save_edited": "Save all edited (0)",
+                "btn_save_edited_n": "Save all edited ({n})",
+                "btn_save_attachments": "Save attachments… (0)",
+                "btn_save_attachments_n": "Save attachments… ({n})",
+                "btn_lang_toggle": "Suomi",
+                "status_empty": "No messages loaded",
+                "status_loaded": "Loaded: {total} | Selected: {selected}",
+                "frame_messages": "Emails (Ctrl/Shift = multi-select)",
+                "btn_select_all": "Select all",
+                "btn_clear_sel": "Clear selection",
+                "btn_close_sel": "Close selected",
+                "frame_details": "Message details & editing",
+                "lbl_select_msg": "Select a message from the list",
+                "lbl_multi_summary": (
+                    "Selected {count} emails.\n"
+                    "Total attachments in selected messages: {att_count}\n\n"
+                    "Use toolbar buttons to save all selected EML files or all attachments to a folder."
+                ),
+                "btn_show_att": "Show attachments (0)",
+                "btn_show_att_n": "Show attachments ({n})",
+                "btn_open_browser": "Open in browser",
+                "chk_show_html": "Show HTML formatting",
+                "frame_headers": "Headers (double-click Value to edit)",
+                "col_field": "Field",
+                "col_value": "Value",
+                "frame_body": "Message body",
+                "chk_edit_body": "Edit body text (Ctrl+E)",
+                "btn_apply_body": "Apply body changes",
+                "btn_cancel_body": "Cancel",
+                "no_subject": "(No subject)",
+                "unknown_sender": "Unknown",
+                "dlg_open_files": "Select EML files to open",
+                "ft_eml": "EML emails",
+                "ft_all": "All files",
+                "dlg_open_folder": "Select folder containing EML files",
+                "msg_no_files_title": "No files",
+                "msg_no_files_body": "No .eml files were found in the selected folder.",
+                "msg_err_title": "Error",
+                "msg_err_read": "Failed to read {name}:\n{err}",
+                "msg_warn_title": "Cannot edit",
+                "msg_dup_header": "The '{field}' header appears multiple times and cannot be edited here.",
+                "msg_invalid_header": "Invalid header value:\n{err}",
+                "msg_body_applied_title": "Body updated",
+                "msg_body_applied": "Body changes applied in memory. Save the EML file to write to disk.",
+                "msg_no_text": "(No readable text content)",
+                "msg_browser_err": "Failed to open in browser:\n{err}",
+                "dlg_save_eml": "Save EML file as",
+                "dlg_save_multi_eml": "Choose destination folder for {n} EML files",
+                "dlg_save_edited": "Choose folder for {n} edited EML files",
+                "msg_saved_title": "Saved",
+                "msg_saved_file": "File saved:\n{path}",
+                "msg_saved_multi": "Saved {n} EML files to folder:\n{folder}",
+                "msg_save_err": "Save failed:\n{err}",
+                "msg_no_att_title": "No attachments",
+                "msg_no_att_body": "Selected messages have no attachments.",
+                "dlg_save_att_folder": "Choose destination folder for attachments ({n} files)",
+                "msg_att_saved": "Saved {n} attachment(s) to folder:\n{folder}",
+                "dlg_att_title": "Attachments ({n})",
+                "lbl_att_hint": "Select attachments (Ctrl/Shift = multi-select):",
+                "btn_att_open": "Open",
+                "btn_att_save_sel": "Save selected…",
+                "btn_att_save_all": "Save all…",
+                "btn_close": "Close",
+                "msg_att_open_err": "Could not open attachment:\n{err}",
+                "dlg_att_save_as": "Save attachment as",
+                "msg_att_saved_one": "Attachment saved:\n{path}",
+            },
+            "fi": {
+                "app_title": "EML-luku- ja muokkausohjelma",
+                "btn_open_files": "Valitse EML-tiedostot…",
+                "btn_open_folder": "Avaa kansio…",
+                "btn_save_selected": "Tallenna valitut EML…",
+                "btn_save_edited": "Tallenna kaikki muutetut (0)",
+                "btn_save_edited_n": "Tallenna kaikki muutetut ({n})",
+                "btn_save_attachments": "Tallenna liitteet… (0)",
+                "btn_save_attachments_n": "Tallenna liitteet… ({n})",
+                "btn_lang_toggle": "English",
+                "status_empty": "Ei viestejä ladattuna",
+                "status_loaded": "Ladattu: {total} | Valittu: {selected}",
+                "frame_messages": "Sähköpostit (Ctrl/Shift = monivalinta)",
+                "btn_select_all": "Valitse kaikki",
+                "btn_clear_sel": "Poista valinta",
+                "btn_close_sel": "Sulje valitut",
+                "frame_details": "Viestin tiedot ja muokkaus",
+                "lbl_select_msg": "Valitse viesti listasta",
+                "lbl_multi_summary": (
+                    "Valittuna {count} sähköpostia.\n"
+                    "Liitteitä yhteensä valituissa viesteissä: {att_count} kpl\n\n"
+                    "Voit tallentaa kaikki valitut EML-tiedostot tai kaikkien valittujen viestien liitteet kansioon yläpalkin napeista."
+                ),
+                "btn_show_att": "Näytä liitteet (0)",
+                "btn_show_att_n": "Näytä liitteet ({n})",
+                "btn_open_browser": "Avaa selaimessa",
+                "chk_show_html": "Näytä HTML-muotoilu",
+                "frame_headers": "Otsikkotiedot (kaksoisklikkaa arvoa muokataksesi)",
+                "col_field": "Kenttä",
+                "col_value": "Arvo",
+                "frame_body": "Viestin sisältö (Body)",
+                "chk_edit_body": "Muokkaa viestitekstiä (Ctrl+E)",
+                "btn_apply_body": "Hyväksy tekstin muutokset",
+                "btn_cancel_body": "Peruuta",
+                "no_subject": "(Ei aihetta)",
+                "unknown_sender": "Tuntematon",
+                "dlg_open_files": "Valitse luettavat EML-tiedostot",
+                "ft_eml": "EML-sähköpostit",
+                "ft_all": "Kaikki tiedostot",
+                "dlg_open_folder": "Valitse kansio, jossa on EML-tiedostoja",
+                "msg_no_files_title": "Ei tiedostoja",
+                "msg_no_files_body": "Valitusta kansiosta ei löytynyt .eml-tiedostoja.",
+                "msg_err_title": "Virhe",
+                "msg_err_read": "Virhe luettaessa {name}:\n{err}",
+                "msg_warn_title": "Ei voi muokata",
+                "msg_dup_header": "Kenttä '{field}' esiintyy useamman kerran eikä sitä voi muokata tässä.",
+                "msg_invalid_header": "Virheellinen otsikkoarvo:\n{err}",
+                "msg_body_applied_title": "Teksti päivitetty",
+                "msg_body_applied": "Viestitekstin muutokset on otettu käyttöön muistissa. Tallenna EML-tiedosto tallentaaksesi muutokset levylle.",
+                "msg_no_text": "(Ei luettavaa tekstisisältöä)",
+                "msg_browser_err": "Avaaminen selaimessa epäonnistui:\n{err}",
+                "dlg_save_eml": "Tallenna EML-tiedosto nimellä",
+                "dlg_save_multi_eml": "Valitse kohdekansio {n} EML-tiedostolle",
+                "dlg_save_edited": "Valitse kohdekansio {n} muokatulle EML-tiedostolle",
+                "msg_saved_title": "Tallennettu",
+                "msg_saved_file": "Tiedosto tallennettu:\n{path}",
+                "msg_saved_multi": "Tallennettu {n} EML-tiedostoa kansioon:\n{folder}",
+                "msg_save_err": "Tallennus epäonnistui:\n{err}",
+                "msg_no_att_title": "Ei liitteitä",
+                "msg_no_att_body": "Valituissa viesteissä ei ole liitteitä.",
+                "dlg_save_att_folder": "Valitse kohdekansio liitteille ({n} kpl)",
+                "msg_att_saved": "Tallennettu {n} liitettä kansioon:\n{folder}",
+                "dlg_att_title": "Liitteet ({n} kpl)",
+                "lbl_att_hint": "Valitse liitteet listasta (Ctrl/Shift = monivalinta):",
+                "btn_att_open": "Avaa",
+                "btn_att_save_sel": "Tallenna valitut…",
+                "btn_att_save_all": "Tallenna kaikki…",
+                "btn_close": "Sulje",
+                "msg_att_open_err": "Liitettä ei voitu avata:\n{err}",
+                "dlg_att_save_as": "Tallenna liite nimellä",
+                "msg_att_saved_one": "Liite tallennettu:\n{path}",
+            },
+        }
+        template = strings.get(self.lang, strings["en"]).get(key, key)
+        return template.format(**kwargs) if kwargs else template
+
+    def _toggle_language(self):
+        self.lang = "fi" if self.lang == "en" else "en"
+        self._apply_translations()
+
+    def _apply_translations(self):
+        self.root.title(self.tr("app_title"))
+        self.btn_open_files.config(text=self.tr("btn_open_files"))
+        self.btn_open_folder.config(text=self.tr("btn_open_folder"))
+        self.save_one_btn.config(text=self.tr("btn_save_selected"))
+        self.lang_btn.config(text=self.tr("btn_lang_toggle"))
+
+        self.list_frame.config(text=self.tr("frame_messages"))
+        self.btn_select_all.config(text=self.tr("btn_select_all"))
+        self.btn_clear_sel.config(text=self.tr("btn_clear_sel"))
+        self.btn_close_sel.config(text=self.tr("btn_close_sel"))
+
+        self.details_frame.config(text=self.tr("frame_details"))
+        self.browser_btn.config(text=self.tr("btn_open_browser"))
+        self.html_check.config(text=self.tr("chk_show_html"))
+
+        self.headers_frame.config(text=self.tr("frame_headers"))
+        self.headers_tree.heading("field", text=self.tr("col_field"))
+        self.headers_tree.heading("value", text=self.tr("col_value"))
+
+        self.body_frame.config(text=self.tr("frame_body"))
+        self.edit_body_check.config(text=self.tr("chk_edit_body"))
+        self.apply_body_btn.config(text=self.tr("btn_apply_body"))
+        self.cancel_body_btn.config(text=self.tr("btn_cancel_body"))
+
+        self._refresh_list_labels()
+        self._update_edited_counter()
+        self._on_message_selected()
+
+    def _bind_shortcuts(self):
+        self.root.bind("<Control-s>", lambda _e: self.save_selected_eml())
+        self.root.bind("<Control-S>", lambda _e: self.save_all_edited())
+        self.root.bind("<Control-o>", lambda _e: self.select_files())
+        self.root.bind("<Control-O>", lambda _e: self.select_files())
+        self.root.bind("<Control-e>", lambda _e: self._toggle_shortcut_edit())
+        self.root.bind("<Control-E>", lambda _e: self._toggle_shortcut_edit())
+
+    def _toggle_shortcut_edit(self):
+        if len(self._selected_indexes()) == 1:
+            self.edit_body_var.set(not self.edit_body_var.get())
+            self._toggle_body_edit_mode()
+
+    def _build_ui(self):
+        toolbar = ttk.Frame(self.root, padding=8)
+        toolbar.pack(fill=tk.X)
+
+        self.btn_open_files = ttk.Button(toolbar, command=self.select_files)
+        self.btn_open_files.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.btn_open_folder = ttk.Button(toolbar, command=self.select_folder)
+        self.btn_open_folder.pack(side=tk.LEFT, padx=(0, 6))
+
+        ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
+
+        self.save_one_btn = ttk.Button(
+            toolbar, command=self.save_selected_eml, state=tk.DISABLED
+        )
+        self.save_one_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.save_all_btn = ttk.Button(
+            toolbar, command=self.save_all_edited, state=tk.DISABLED
+        )
+        self.save_all_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
+
+        self.save_attachments_btn = ttk.Button(
+            toolbar, command=self.save_selected_messages_attachments, state=tk.DISABLED
+        )
+        self.save_attachments_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.lang_btn = ttk.Button(toolbar, command=self._toggle_language)
+        self.lang_btn.pack(side=tk.RIGHT, padx=(8, 0))
+
+        self.status_label = ttk.Label(toolbar)
+        self.status_label.pack(side=tk.RIGHT)
+
+        paned = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
+        paned.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+
+        # Left pane: multi-select email list
+        self.list_frame = ttk.LabelFrame(paned, padding=6)
+        paned.add(self.list_frame, weight=1)
+
+        list_actions = ttk.Frame(self.list_frame)
+        list_actions.pack(fill=tk.X, pady=(0, 6))
+
+        self.btn_select_all = ttk.Button(list_actions, command=self._select_all_messages)
+        self.btn_select_all.pack(side=tk.LEFT, padx=(0, 4))
+
+        self.btn_clear_sel = ttk.Button(list_actions, command=self._clear_selection)
+        self.btn_clear_sel.pack(side=tk.LEFT, padx=(0, 4))
+
+        self.btn_close_sel = ttk.Button(list_actions, command=self._remove_selected_messages)
+        self.btn_close_sel.pack(side=tk.RIGHT)
+
+        list_inner = ttk.Frame(self.list_frame)
+        list_inner.pack(fill=tk.BOTH, expand=True)
+
+        self.message_listbox = tk.Listbox(
+            list_inner, exportselection=False, selectmode=tk.EXTENDED
+        )
+        list_scroll = ttk.Scrollbar(
+            list_inner, orient=tk.VERTICAL, command=self.message_listbox.yview
+        )
+        self.message_listbox.configure(yscrollcommand=list_scroll.set)
+        self.message_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        list_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.message_listbox.bind("<<ListboxSelect>>", self._on_message_selected)
+        self.message_listbox.bind("<Control-a>", lambda _e: self._select_all_messages())
+        self.message_listbox.bind("<Control-A>", lambda _e: self._select_all_messages())
+
+        # Right pane: headers, actions, and body
+        self.details_frame = ttk.LabelFrame(paned, padding=6)
+        paned.add(self.details_frame, weight=2)
+
+        top_bar = ttk.Frame(self.details_frame)
+        top_bar.pack(fill=tk.X, pady=(0, 6))
+
+        self.summary_label = ttk.Label(top_bar, justify=tk.LEFT)
+        self.summary_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        right_buttons = ttk.Frame(top_bar)
+        right_buttons.pack(side=tk.RIGHT, anchor=tk.N)
+
+        self.attachments_btn = ttk.Button(
+            right_buttons, command=self._open_attachments_dialog, state=tk.DISABLED
+        )
+        self.attachments_btn.pack(fill=tk.X, pady=(0, 4))
+
+        self.browser_btn = ttk.Button(
+            right_buttons, command=self._open_in_browser, state=tk.DISABLED
+        )
+        self.browser_btn.pack(fill=tk.X, pady=(0, 4))
+
+        self.html_check = ttk.Checkbutton(
+            right_buttons,
+            variable=self.show_html_var,
+            command=self._refresh_body_view,
+        )
+        self.html_check.pack(anchor=tk.W)
+
+        # Editable headers table
+        self.headers_frame = ttk.LabelFrame(self.details_frame, padding=4)
+        self.headers_frame.pack(fill=tk.X, pady=(0, 6))
+
+        self.headers_tree = ttk.Treeview(
+            self.headers_frame, columns=("field", "value"), show="headings", height=6
+        )
+        self.headers_tree.column("field", width=130, minwidth=90, stretch=False)
+        self.headers_tree.column("value", width=500, minwidth=200, stretch=True)
+        headers_scroll = ttk.Scrollbar(
+            self.headers_frame, orient=tk.VERTICAL, command=self.headers_tree.yview
+        )
+        self.headers_tree.configure(yscrollcommand=headers_scroll.set)
+        self.headers_tree.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        headers_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.headers_tree.bind("<Double-1>", self._edit_header_cell)
+
+        # Message body + editing controls
+        self.body_frame = ttk.LabelFrame(self.details_frame, padding=4)
+        self.body_frame.pack(fill=tk.BOTH, expand=True)
+
+        body_toolbar = ttk.Frame(self.body_frame)
+        body_toolbar.pack(fill=tk.X, pady=(0, 4))
+
+        self.edit_body_check = ttk.Checkbutton(
+            body_toolbar,
+            variable=self.edit_body_var,
+            command=self._toggle_body_edit_mode,
+        )
+        self.edit_body_check.pack(side=tk.LEFT)
+
+        self.apply_body_btn = ttk.Button(
+            body_toolbar, command=self._apply_body_changes, state=tk.DISABLED
+        )
+        self.apply_body_btn.pack(side=tk.LEFT, padx=(10, 4))
+
+        self.cancel_body_btn = ttk.Button(
+            body_toolbar, command=self._cancel_body_changes, state=tk.DISABLED
+        )
+        self.cancel_body_btn.pack(side=tk.LEFT)
+
+        body_inner = ttk.Frame(self.body_frame)
+        body_inner.pack(fill=tk.BOTH, expand=True)
+
+        self.body_text = tk.Text(
+            body_inner, wrap=tk.WORD, state=tk.DISABLED, padx=8, pady=8, undo=True
+        )
+        self._init_text_tags()
+
+        body_scroll = ttk.Scrollbar(
+            body_inner, orient=tk.VERTICAL, command=self.body_text.yview
+        )
+        self.body_text.configure(yscrollcommand=body_scroll.set)
+        self.body_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        body_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self._apply_translations()
+
+    def _init_text_tags(self):
+        self.body_text.tag_configure("bold", font=("TkDefaultFont", 10, "bold"))
+        self.body_text.tag_configure("italic", font=("TkDefaultFont", 10, "italic"))
+        self.body_text.tag_configure("underline", underline=True)
+        self.body_text.tag_configure("h1", font=("TkDefaultFont", 14, "bold"), spacing3=4)
+        self.body_text.tag_configure("h2", font=("TkDefaultFont", 12, "bold"), spacing3=3)
+        self.body_text.tag_configure("quote", lmargin1=20, lmargin2=20, foreground="#555555")
+        self.body_text.tag_configure("code", font=("TkFixedFont", 9), background="#f0f0f0")
+        self.body_text.tag_configure("hr", foreground="#aaaaaa")
+
+    def _selected_indexes(self):
+        return list(self.message_listbox.curselection())
+
+    def _select_all_messages(self):
+        if self.messages:
+            self.message_listbox.selection_set(0, tk.END)
+            self._on_message_selected()
+        return "break"
+
+    def _clear_selection(self):
+        self.message_listbox.selection_clear(0, tk.END)
+        self._on_message_selected()
+
+    def _remove_selected_messages(self):
+        indexes = self._selected_indexes()
+        if not indexes:
+            return
+        for idx in sorted(indexes, reverse=True):
+            del self.messages[idx]
+        self._refresh_list_labels()
+        self._update_edited_counter()
+        if self.messages:
+            new_idx = min(indexes[0], len(self.messages) - 1)
+            self.message_listbox.selection_set(new_idx)
+        self._on_message_selected()
+
+    def select_files(self):
+        paths = filedialog.askopenfilenames(
+            title=self.tr("dlg_open_files"),
+            filetypes=[(self.tr("ft_eml"), "*.eml"), (self.tr("ft_all"), "*.*")],
+        )
+        if paths:
+            self._load_paths([Path(p) for p in paths])
+
+    def select_folder(self):
+        folder = filedialog.askdirectory(title=self.tr("dlg_open_folder"))
+        if folder:
+            paths = sorted(Path(folder).glob("*.eml"))
+            if not paths:
+                messagebox.showinfo(
+                    self.tr("msg_no_files_title"), self.tr("msg_no_files_body")
+                )
+                return
+            self._load_paths(paths)
+
+    def _load_paths(self, paths):
+        self.messages.clear()
+        self.message_listbox.delete(0, tk.END)
+
+        for path in paths:
+            try:
+                with open(path, "rb") as f:
+                    msg = BytesParser(policy=policy.default).parse(f)
+                self.messages.append({"path": path, "message": msg, "edited": False})
+            except Exception as e:
+                messagebox.showerror(
+                    self.tr("msg_err_title"),
+                    self.tr("msg_err_read", name=path.name, err=e),
+                )
+
+        self._refresh_list_labels()
+        self._update_edited_counter()
+        if self.messages:
+            self.message_listbox.selection_set(0)
+        self._on_message_selected()
+
+    def _refresh_list_labels(self):
+        selected = set(self._selected_indexes())
+        self.message_listbox.delete(0, tk.END)
+        for idx, item in enumerate(self.messages):
+            msg = item["message"]
+            mark = "* " if item["edited"] else ""
+            subject = msg.get("Subject", self.tr("no_subject"))
+            sender = msg.get("From", self.tr("unknown_sender"))
+            self.message_listbox.insert(tk.END, f"{mark}{subject}  —  [{sender}]")
+            if idx in selected:
+                self.message_listbox.selection_set(idx)
+
+    def _update_edited_counter(self):
+        edited_count = sum(1 for item in self.messages if item["edited"])
+        if edited_count > 0:
+            self.save_all_btn.config(
+                text=self.tr("btn_save_edited_n", n=edited_count), state=tk.NORMAL
+            )
+        else:
+            self.save_all_btn.config(
+                text=self.tr("btn_save_edited"), state=tk.DISABLED
+            )
+
+    def _extract_attachments_from_message(self, msg):
+        """Returns all MIME and UUencode attachments for a single EmailMessage."""
+        attachments = []
+        for part in msg.walk():
+            if part.is_multipart():
+                continue
+            ctype = part.get_content_type()
+            filename = part.get_filename()
+
+            if ctype in ("application/x-uuencode", "text/x-uuencode"):
+                raw = part.get_content()
+                if isinstance(raw, bytes):
+                    raw = raw.decode("latin1", errors="replace")
+                _, uu_items = decode_uuencode_blocks(raw)
+                if uu_items:
+                    attachments.extend(uu_items)
+                    continue
+
+            if part.get_content_disposition() == "attachment" or filename:
+                attachments.append(
+                    {
+                        "filename": filename or "unnamed_attachment.bin",
+                        "data": part.get_payload(decode=True) or b"",
+                        "source": "MIME",
+                    }
+                )
+                continue
+
+            if ctype == "text/plain":
+                content = part.get_content()
+                if isinstance(content, str) and "begin " in content:
+                    _, uu_items = decode_uuencode_blocks(content)
+                    attachments.extend(uu_items)
+
+        return attachments
+
+    def _on_message_selected(self, _event=None):
+        indexes = self._selected_indexes()
+        total = len(self.messages)
+
+        if total == 0:
+            self.status_label.config(text=self.tr("status_empty"))
+        else:
+            self.status_label.config(
+                text=self.tr("status_loaded", total=total, selected=len(indexes))
+            )
+
+        if not indexes:
+            self.current_attachments = []
+            self.current_text = None
+            self.current_html = None
+            self.save_one_btn.config(state=tk.DISABLED)
+            self.save_attachments_btn.config(
+                text=self.tr("btn_save_attachments"), state=tk.DISABLED
+            )
+            self.attachments_btn.config(
+                text=self.tr("btn_show_att"), state=tk.DISABLED
+            )
+            self.browser_btn.config(state=tk.DISABLED)
+            self.edit_body_check.config(state=tk.DISABLED)
+            self.summary_label.config(text=self.tr("lbl_select_msg"))
+            self.headers_tree.delete(*self.headers_tree.get_children())
+            self._set_body_readonly_mode()
+            self.body_text.config(state=tk.NORMAL)
+            self.body_text.delete("1.0", tk.END)
+            self.body_text.config(state=tk.DISABLED)
+            return
+
+        self.save_one_btn.config(state=tk.NORMAL)
+
+        # Multi-selection (2 or more messages selected)
+        if len(indexes) > 1:
+            all_selected_attachments = []
+            for idx in indexes:
+                all_selected_attachments.extend(
+                    self._extract_attachments_from_message(self.messages[idx]["message"])
+                )
+            self.current_attachments = all_selected_attachments
+            att_count = len(all_selected_attachments)
+
+            self.save_attachments_btn.config(
+                text=self.tr("btn_save_attachments_n", n=att_count),
+                state=tk.NORMAL if att_count > 0 else tk.DISABLED,
+            )
+            self.attachments_btn.config(
+                text=self.tr("btn_show_att_n", n=att_count),
+                state=tk.NORMAL if att_count > 0 else tk.DISABLED,
+            )
+            self.browser_btn.config(state=tk.DISABLED)
+            self.edit_body_check.config(state=tk.DISABLED)
+            self._set_body_readonly_mode()
+
+            self.summary_label.config(
+                text=self.tr("lbl_multi_summary", count=len(indexes), att_count=att_count)
+            )
+            self.headers_tree.delete(*self.headers_tree.get_children())
+            self.body_text.config(state=tk.NORMAL)
+            self.body_text.delete("1.0", tk.END)
+            self.body_text.config(state=tk.DISABLED)
+            return
+
+        # Single message selected
+        item = self.messages[indexes[0]]
+        path, msg = item["path"], item["message"]
+
+        self.edit_body_check.config(state=tk.NORMAL)
+        self._set_body_readonly_mode()
+
+        self.headers_tree.delete(*self.headers_tree.get_children())
+        for idx, (k, v) in enumerate(msg.items()):
+            self.headers_tree.insert("", tk.END, iid=str(idx), values=(str(k), str(v)))
+
+        self.current_attachments = []
+        plain_parts = []
+        html_parts = []
+
+        for part in msg.walk():
+            if part.is_multipart():
+                continue
+
+            ctype = part.get_content_type()
+            filename = part.get_filename()
+
+            if ctype in ("application/x-uuencode", "text/x-uuencode"):
+                raw = part.get_content()
+                if isinstance(raw, bytes):
+                    raw = raw.decode("latin1", errors="replace")
+                _, uu_items = decode_uuencode_blocks(raw)
+                if uu_items:
+                    self.current_attachments.extend(uu_items)
+                    continue
+
+            if part.get_content_disposition() == "attachment" or filename:
+                self.current_attachments.append(
+                    {
+                        "filename": filename or "unnamed_attachment.bin",
+                        "data": part.get_payload(decode=True) or b"",
+                        "source": "MIME",
+                    }
+                )
+                continue
+
+            if ctype == "text/plain":
+                content = part.get_content()
+                if isinstance(content, str) and "begin " in content:
+                    clean_text, uu_items = decode_uuencode_blocks(content)
+                    self.current_attachments.extend(uu_items)
+                    plain_parts.append(clean_text)
+                else:
+                    plain_parts.append(content)
+            elif ctype == "text/html":
+                html_parts.append(part.get_content())
+
+        self.current_text = "\n\n".join(p for p in plain_parts if p and p.strip()) or None
+        self.current_html = "\n".join(h for h in html_parts if h and h.strip()) or None
+
+        count = len(self.current_attachments)
+        self.attachments_btn.config(
+            text=self.tr("btn_show_att_n", n=count),
+            state=tk.NORMAL if count > 0 else tk.DISABLED,
+        )
+        self.save_attachments_btn.config(
+            text=self.tr("btn_save_attachments_n", n=count),
+            state=tk.NORMAL if count > 0 else tk.DISABLED,
+        )
+        self.browser_btn.config(
+            state=tk.NORMAL if self.current_html else tk.DISABLED
+        )
+
+        edited_tag = " [EDITED]" if item["edited"] else ""
+        self.summary_label.config(text=f"File: {path.name}{edited_tag}")
+        self._refresh_body_view()
+
+    def _edit_header_cell(self, event):
+        indexes = self._selected_indexes()
+        if len(indexes) != 1:
+            return
+        if self.headers_tree.identify_region(event.x, event.y) != "cell":
+            return
+        row_id = self.headers_tree.identify_row(event.y)
+        col_id = self.headers_tree.identify_column(event.x)
+        if not row_id or col_id != "#2":
+            return
+
+        msg_idx = indexes[0]
+        item = self.messages[msg_idx]
+        msg = item["message"]
+        headers = list(msg.items())
+        h_idx = int(row_id)
+        if not 0 <= h_idx < len(headers):
+            return
+
+        field_name, old_val = headers[h_idx]
+        field_str = str(field_name)
+
+        if sum(1 for k, _ in headers if str(k).lower() == field_str.lower()) > 1:
+            messagebox.showwarning(
+                self.tr("msg_warn_title"),
+                self.tr("msg_dup_header", field=field_str),
+            )
+            return
+
+        bounds = self.headers_tree.bbox(row_id, col_id)
+        if not bounds:
+            return
+        x, y, w, h = bounds
+
+        entry = ttk.Entry(self.headers_tree)
+        entry.place(x=x, y=y, width=w, height=h)
+        entry.insert(0, str(old_val))
+        entry.select_range(0, tk.END)
+        entry.focus()
+
+        def commit(_e=None):
+            if not entry.winfo_exists():
+                return "break"
+            new_val = entry.get()
+            entry.destroy()
+            if new_val == str(old_val):
+                return "break"
+
+            updated = deepcopy(msg)
+            try:
+                updated.replace_header(field_str, new_val)
+            except (TypeError, ValueError) as err:
+                messagebox.showerror(
+                    self.tr("msg_err_title"),
+                    self.tr("msg_invalid_header", err=err),
+                )
+                return "break"
+
+            item["message"] = updated
+            item["edited"] = True
+            self._refresh_list_labels()
+            self._update_edited_counter()
+            self._on_message_selected()
+            return "break"
+
+        entry.bind("<Return>", commit)
+        entry.bind("<FocusOut>", commit)
+        entry.bind("<Escape>", lambda _e: entry.destroy())
+
+    def _set_body_readonly_mode(self):
+        self.edit_body_var.set(False)
+        self.body_text.config(state=tk.DISABLED, background="SystemWindow")
+        self.apply_body_btn.config(state=tk.DISABLED)
+        self.cancel_body_btn.config(state=tk.DISABLED)
+
+    def _toggle_body_edit_mode(self):
+        if len(self._selected_indexes()) != 1:
+            self._set_body_readonly_mode()
+            return
+
+        if self.edit_body_var.get():
+            editable_text = self.current_text
+            if not editable_text and self.current_html:
+                stripper = HTMLStripper()
+                stripper.feed(self.current_html)
+                editable_text = stripper.get_text().strip()
+
+            self.body_text.config(state=tk.NORMAL, background="#fffef0")
+            self.body_text.delete("1.0", tk.END)
+            self.body_text.insert("1.0", editable_text or "")
+            self.body_text.focus_set()
+            self.apply_body_btn.config(state=tk.NORMAL)
+            self.cancel_body_btn.config(state=tk.NORMAL)
+        else:
+            self._set_body_readonly_mode()
+            self._refresh_body_view()
+
+    def _cancel_body_changes(self):
+        self._set_body_readonly_mode()
+        self._refresh_body_view()
+
+    def _apply_body_changes(self):
+        indexes = self._selected_indexes()
+        if len(indexes) != 1:
+            return
+        new_text = self.body_text.get("1.0", "end-1c")
+        item = self.messages[indexes[0]]
+        updated = deepcopy(item["message"])
+
+        self._replace_message_body(updated, new_text)
+        item["message"] = updated
+        item["edited"] = True
+
+        self._set_body_readonly_mode()
+        self._refresh_list_labels()
+        self._update_edited_counter()
+        self._on_message_selected()
+        messagebox.showinfo(
+            self.tr("msg_body_applied_title"), self.tr("msg_body_applied")
+        )
+
+    @staticmethod
+    def _replace_message_body(message, text):
+        if not message.is_multipart():
+            message.set_content(text)
+            return
+
+        body_parts = []
+
+        def find_body_parts(parent):
+            payload = parent.get_payload()
+            if not isinstance(payload, list):
+                return
+            for part in list(payload):
+                if part.is_multipart():
+                    find_body_parts(part)
+                elif (
+                    part.get_content_disposition() != "attachment"
+                    and not part.get_filename()
+                    and part.get_content_type() in ("text/plain", "text/html")
+                ):
+                    body_parts.append((parent, part))
+
+        find_body_parts(message)
+        if not body_parts:
+            new_part = EmailMessage(policy=policy.default)
+            new_part.set_content(text)
+            message.get_payload().insert(0, new_part)
+            return
+
+        first_parent, first_part = body_parts[0]
+        first_part.set_content(text)
+        for parent, part in body_parts[1:]:
+            parent.get_payload().remove(part)
+
+    def _refresh_body_view(self):
+        if self.edit_body_var.get():
+            return
+
+        self.body_text.config(state=tk.NORMAL)
+        self.body_text.delete("1.0", tk.END)
+
+        if self.show_html_var.get() and self.current_html:
+            renderer = TkHTMLRenderer(self.body_text)
+            renderer.feed(self.current_html)
+        elif self.current_text:
+            self.body_text.insert("1.0", self.current_text.strip())
+        elif self.current_html:
+            stripper = HTMLStripper()
+            stripper.feed(self.current_html)
+            self.body_text.insert("1.0", stripper.get_text().strip())
+        else:
+            self.body_text.insert("1.0", self.tr("msg_no_text"))
+
+        self.body_text.config(state=tk.DISABLED)
+
+    def _open_in_browser(self):
+        if not self.current_html:
+            return
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".html", delete=False
+            ) as tmp:
+                tmp.write(self.current_html)
+                tmp_path = tmp.name
+            webbrowser.open(Path(tmp_path).as_uri())
+        except Exception as e:
+            messagebox.showerror(
+                self.tr("msg_err_title"), self.tr("msg_browser_err", err=e)
+            )
+
+    def save_selected_eml(self):
+        indexes = self._selected_indexes()
+        if not indexes:
+            return
+
+        if len(indexes) == 1:
+            item = self.messages[indexes[0]]
+            src = item["path"]
+            default_name = f"{src.stem}_edited.eml" if item["edited"] else src.name
+
+            save_path = filedialog.asksaveasfilename(
+                title=self.tr("dlg_save_eml"),
+                initialdir=str(src.parent),
+                initialfile=default_name,
+                defaultextension=".eml",
+                filetypes=[(self.tr("ft_eml"), "*.eml"), (self.tr("ft_all"), "*.*")],
+            )
+            if not save_path:
+                return
+
+            try:
+                with open(save_path, "wb") as f:
+                    f.write(item["message"].as_bytes(policy=policy.default))
+                item["path"] = Path(save_path)
+                item["edited"] = False
+                self._refresh_list_labels()
+                self._update_edited_counter()
+                self._on_message_selected()
+                messagebox.showinfo(
+                    self.tr("msg_saved_title"),
+                    self.tr("msg_saved_file", path=save_path),
+                )
+            except Exception as e:
+                messagebox.showerror(
+                    self.tr("msg_err_title"), self.tr("msg_save_err", err=e)
+                )
+            return
+
+        out_dir = filedialog.askdirectory(
+            title=self.tr("dlg_save_multi_eml", n=len(indexes))
+        )
+        if not out_dir:
+            return
+
+        out_path = Path(out_dir)
+        saved_count = 0
+        try:
+            for idx in indexes:
+                item = self.messages[idx]
+                src = item["path"]
+                base_name = f"{src.stem}_edited.eml" if item["edited"] else src.name
+                dest = self._unique_dest_path(out_path, base_name)
+                with open(dest, "wb") as f:
+                    f.write(item["message"].as_bytes(policy=policy.default))
+                item["path"] = dest
+                item["edited"] = False
+                saved_count += 1
+
+            self._refresh_list_labels()
+            self._update_edited_counter()
+            self._on_message_selected()
+            messagebox.showinfo(
+                self.tr("msg_saved_title"),
+                self.tr("msg_saved_multi", n=saved_count, folder=out_dir),
+            )
+        except Exception as e:
+            messagebox.showerror(
+                self.tr("msg_err_title"), self.tr("msg_save_err", err=e)
+            )
+
+    def save_all_edited(self):
+        edited_items = [item for item in self.messages if item["edited"]]
+        if not edited_items:
+            return
+
+        out_dir = filedialog.askdirectory(
+            title=self.tr("dlg_save_edited", n=len(edited_items))
+        )
+        if not out_dir:
+            return
+
+        out_path = Path(out_dir)
+        saved_count = 0
+        try:
+            for item in edited_items:
+                src = item["path"]
+                dest = self._unique_dest_path(out_path, f"{src.stem}_edited.eml")
+                with open(dest, "wb") as f:
+                    f.write(item["message"].as_bytes(policy=policy.default))
+                item["path"] = dest
+                item["edited"] = False
+                saved_count += 1
+
+            self._refresh_list_labels()
+            self._update_edited_counter()
+            self._on_message_selected()
+            messagebox.showinfo(
+                self.tr("msg_saved_title"),
+                self.tr("msg_saved_multi", n=saved_count, folder=out_dir),
+            )
+        except Exception as e:
+            messagebox.showerror(
+                self.tr("msg_err_title"), self.tr("msg_save_err", err=e)
+            )
+
+    @staticmethod
+    def _unique_dest_path(folder, filename):
+        dest = Path(folder) / filename
+        counter = 1
+        while dest.exists():
+            dest = Path(folder) / f"{Path(filename).stem}_{counter}{Path(filename).suffix}"
+            counter += 1
+        return dest
+
+    def _save_attachments_to_folder(self, items, parent_win=None):
+        if not items:
+            messagebox.showinfo(
+                self.tr("msg_no_att_title"),
+                self.tr("msg_no_att_body"),
+                parent=parent_win or self.root,
+            )
+            return
+
+        folder = filedialog.askdirectory(
+            title=self.tr("dlg_save_att_folder", n=len(items)),
+            parent=parent_win or self.root,
+        )
+        if not folder:
+            return
+
+        try:
+            for att in items:
+                dest = self._unique_dest_path(folder, att["filename"])
+                with open(dest, "wb") as f:
+                    f.write(att["data"])
+            messagebox.showinfo(
+                self.tr("msg_saved_title"),
+                self.tr("msg_att_saved", n=len(items), folder=folder),
+                parent=parent_win or self.root,
+            )
+        except Exception as e:
+            messagebox.showerror(
+                self.tr("msg_err_title"),
+                self.tr("msg_save_err", err=e),
+                parent=parent_win or self.root,
+            )
+
+    def save_selected_messages_attachments(self):
+        self._save_attachments_to_folder(self.current_attachments)
+
+    @staticmethod
+    def _format_size(size_bytes):
+        for unit in ("B", "KB", "MB", "GB"):
+            if size_bytes < 1024:
+                return f"{size_bytes:.1f} {unit}"
+            size_bytes /= 1024
+        return f"{size_bytes:.1f} TB"
+
+    def _open_attachments_dialog(self):
+        if not self.current_attachments:
+            return
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title(self.tr("dlg_att_title", n=len(self.current_attachments)))
+        dialog.geometry("540x360")
+        dialog.transient(self.root)
+        dialog.grab_set()
+
+        frame = ttk.Frame(dialog, padding=10)
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(
+            frame,
+            text=self.tr("lbl_att_hint"),
+            font=("TkDefaultFont", 10, "bold"),
+        ).pack(anchor=tk.W, pady=(0, 6))
+
+        list_frame = ttk.Frame(frame)
+        list_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
+
+        att_listbox = tk.Listbox(list_frame, selectmode=tk.EXTENDED)
+        scrollbar = ttk.Scrollbar(
+            list_frame, orient=tk.VERTICAL, command=att_listbox.yview
+        )
+        att_listbox.configure(yscrollcommand=scrollbar.set)
+
+        for att in self.current_attachments:
+            size_str = self._format_size(len(att["data"]))
+            tag = " [UUencode]" if att["source"] == "UUencode" else ""
+            att_listbox.insert(tk.END, f"{att['filename']}  ({size_str}){tag}")
+
+        att_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        att_listbox.selection_set(0)
+
+        def open_selected():
+            sel = att_listbox.curselection()
+            if not sel:
+                return
+            att = self.current_attachments[sel[0]]
+            try:
+                with tempfile.NamedTemporaryFile(
+                    suffix=Path(att["filename"]).suffix, delete=False
+                ) as tmp:
+                    tmp.write(att["data"])
+                    tmp_path = tmp.name
+                if os.name == "nt":
+                    os.startfile(tmp_path)
+                else:
+                    subprocess.Popen(["xdg-open", tmp_path])
+            except Exception as e:
+                messagebox.showerror(
+                    self.tr("msg_err_title"),
+                    self.tr("msg_att_open_err", err=e),
+                    parent=dialog,
+                )
+
+        def save_selected():
+            sel = att_listbox.curselection()
+            if not sel:
+                return
+            if len(sel) == 1:
+                att = self.current_attachments[sel[0]]
+                save_path = filedialog.asksaveasfilename(
+                    title=self.tr("dlg_att_save_as"),
+                    initialfile=att["filename"],
+                    parent=dialog,
+                )
+                if save_path:
+                    try:
+                        with open(save_path, "wb") as f:
+                            f.write(att["data"])
+                        messagebox.showinfo(
+                            self.tr("msg_saved_title"),
+                            self.tr("msg_att_saved_one", path=save_path),
+                            parent=dialog,
+                        )
+                    except Exception as e:
+                        messagebox.showerror(
+                            self.tr("msg_err_title"),
+                            self.tr("msg_save_err", err=e),
+                            parent=dialog,
+                        )
+            else:
+                chosen = [self.current_attachments[i] for i in sel]
+                self._save_attachments_to_folder(chosen, parent_win=dialog)
+
+        def save_all():
+            self._save_attachments_to_folder(self.current_attachments, parent_win=dialog)
+
+        att_listbox.bind("<Double-1>", lambda _e: open_selected())
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill=tk.X)
+        ttk.Button(buttons, text=self.tr("btn_att_open"), command=open_selected).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
+        ttk.Button(buttons, text=self.tr("btn_att_save_sel"), command=save_selected).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
+        ttk.Button(buttons, text=self.tr("btn_att_save_all"), command=save_all).pack(
+            side=tk.LEFT
+        )
+        ttk.Button(buttons, text=self.tr("btn_close"), command=dialog.destroy).pack(
+            side=tk.RIGHT
+        )
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    EmlEditorApp(root)
+    root.mainloop()
