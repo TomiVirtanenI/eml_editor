@@ -234,6 +234,10 @@ class EmlEditorApp:
         self.messages = []  # List of dicts: {"path": Path, "message": EmailMessage, "edited": bool}
         self._visible_indexes = []
         self.search_var = tk.StringVar()
+        self.search_fields = {"subject", "sender"}
+        self.advanced_search = {}
+        self.advanced_search_mode = "all"
+        self.search_live_update = False
         self.current_attachments = []
         self.current_html = None
         self.current_text = None
@@ -262,7 +266,29 @@ class EmlEditorApp:
                 "status_empty": "No messages loaded (drag & drop .eml files here)",
                 "status_loaded": "Loaded: {total} | Selected: {selected}",
                 "frame_messages": "Emails (Ctrl/Shift = multi-select)",
-                "lbl_search": "Search subject or sender:",
+                "lbl_search": "Search:",
+                "btn_search_settings": "Fields…",
+                "dlg_search_settings": "Search fields",
+                "search_settings_hint": (
+                    "Check fields for quick search. Enter field-specific terms separately.\n"
+                    "Quick search and field-specific terms both filter the results."
+                ),
+                "search_match_mode": "Match field-specific terms:",
+                "search_match_all": "All",
+                "search_match_any": "Any",
+                "search_clear_terms": "Clear terms",
+                "search_subject": "Subject",
+                "search_sender": "Sender",
+                "search_to": "Recipient (To)",
+                "search_cc": "Copy (Cc)",
+                "search_body": "Message body",
+                "search_attachments": "Attachment names",
+                "search_filename": "File name",
+                "search_apply": "Apply",
+                "search_update": "Update now",
+                "search_cancel": "Cancel",
+                "search_none_title": "No search fields",
+                "search_none_body": "Select at least one search field.",
                 "btn_select_all": "Select all",
                 "btn_clear_sel": "Clear selection",
                 "btn_close_sel": "Close selected",
@@ -336,7 +362,29 @@ class EmlEditorApp:
                 "status_empty": "Ei viestejä ladattuna (raahaa .eml-tiedostoja ikkunaan)",
                 "status_loaded": "Ladattu: {total} | Valittu: {selected}",
                 "frame_messages": "Sähköpostit (Ctrl/Shift = monivalinta)",
-                "lbl_search": "Hae aiheesta tai lähettäjästä:",
+                "lbl_search": "Hae:",
+                "btn_search_settings": "Kentät…",
+                "dlg_search_settings": "Haun kentät",
+                "search_settings_hint": (
+                    "Valitse rastilla pikahaun kentät. Kirjoita kenttäkohtaiset hakusanat erikseen.\n"
+                    "Pikahaku ja kenttäkohtaiset ehdot rajaavat tuloksia yhdessä."
+                ),
+                "search_match_mode": "Kenttäkohtaisten ehtojen täsmäys:",
+                "search_match_all": "Kaikki",
+                "search_match_any": "Vähintään yksi",
+                "search_clear_terms": "Tyhjennä hakusanat",
+                "search_subject": "Aihe",
+                "search_sender": "Lähettäjä",
+                "search_to": "Vastaanottaja (To)",
+                "search_cc": "Kopio (Cc)",
+                "search_body": "Viestin sisältö",
+                "search_attachments": "Liitteiden nimet",
+                "search_filename": "Tiedostonimi",
+                "search_apply": "Hyväksy",
+                "search_update": "Päivitä samantien",
+                "search_cancel": "Peruuta",
+                "search_none_title": "Ei hakukenttiä",
+                "search_none_body": "Valitse vähintään yksi hakukenttä.",
                 "btn_select_all": "Valitse kaikki",
                 "btn_clear_sel": "Poista valinta",
                 "btn_close_sel": "Sulje valitut",
@@ -416,6 +464,7 @@ class EmlEditorApp:
 
         self.list_frame.config(text=self.tr("frame_messages"))
         self.search_label.config(text=self.tr("lbl_search"))
+        self.search_settings_btn.config(text=self.tr("btn_search_settings"))
         self.btn_select_all.config(text=self.tr("btn_select_all"))
         self.btn_clear_sel.config(text=self.tr("btn_clear_sel"))
         self.btn_close_sel.config(text=self.tr("btn_close_sel"))
@@ -636,6 +685,10 @@ class EmlEditorApp:
         self.search_label.pack(side=tk.LEFT, padx=(0, 6))
         self.search_entry = ttk.Entry(search_frame, textvariable=self.search_var)
         self.search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.search_settings_btn = ttk.Button(
+            search_frame, command=self._open_search_settings
+        )
+        self.search_settings_btn.pack(side=tk.LEFT, padx=(6, 0))
 
         list_inner = ttk.Frame(self.list_frame)
         list_inner.pack(fill=tk.BOTH, expand=True)
@@ -850,17 +903,184 @@ class EmlEditorApp:
         if selected != self._selected_indexes():
             self._on_message_selected()
 
+    def _open_search_settings(self):
+        dialog = tk.Toplevel(self.root)
+        dialog.title(self.tr("dlg_search_settings"))
+        dialog.transient(self.root)
+        dialog.grab_set()
+        frame = ttk.Frame(dialog, padding=10)
+        frame.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(frame, text=self.tr("search_settings_hint")).pack(anchor=tk.W)
+        fields = {}
+        terms = {}
+        for field in ("subject", "sender", "to", "cc", "body", "attachments", "filename"):
+            row = ttk.Frame(frame)
+            row.pack(fill=tk.X, pady=2)
+            var = tk.BooleanVar(master=dialog, value=field in self.search_fields)
+            fields[field] = var
+            ttk.Checkbutton(
+                row, text=self.tr(f"search_{field}"), variable=var,
+                command=lambda name=field: field_changed(name),
+            ).pack(side=tk.LEFT)
+            terms[field] = tk.StringVar(master=dialog, value=self.advanced_search.get(field, ""))
+            ttk.Entry(row, textvariable=terms[field], width=30).pack(
+                side=tk.RIGHT, fill=tk.X, expand=True, padx=(10, 0)
+            )
+
+        mode = tk.StringVar(master=dialog, value=self.advanced_search_mode)
+        live = tk.BooleanVar(master=dialog, value=self.search_live_update)
+        updating = False
+        ttk.Label(frame, text=self.tr("search_match_mode")).pack(anchor=tk.W, pady=(8, 0))
+        mode_row = ttk.Frame(frame)
+        mode_row.pack(fill=tk.X)
+        for value in ("all", "any"):
+            ttk.Radiobutton(
+                mode_row, text=self.tr(f"search_match_{value}"), variable=mode, value=value
+            ).pack(side=tk.LEFT, padx=(0, 10))
+
+        def apply(close=True):
+            selected = {field for field, var in fields.items() if var.get()}
+            if not selected:
+                messagebox.showwarning(
+                    self.tr("search_none_title"),
+                    self.tr("search_none_body"),
+                    parent=dialog,
+                )
+                return False
+            self.search_fields = selected
+            self.advanced_search = {
+                field: var.get().strip() for field, var in terms.items() if var.get().strip()
+            }
+            self.advanced_search_mode = mode.get()
+            self._filter_messages()
+            if close:
+                dialog.destroy()
+            return True
+
+        def refresh_live(*_args):
+            if live.get() and not updating:
+                apply(close=False)
+
+        def field_changed(field):
+            if live.get() and not any(var.get() for var in fields.values()):
+                fields[field].set(True)
+                messagebox.showwarning(
+                    self.tr("search_none_title"),
+                    self.tr("search_none_body"),
+                    parent=dialog,
+                )
+                return
+            refresh_live()
+
+        def toggle_live():
+            if live.get() and not apply(close=False):
+                live.set(False)
+            self.search_live_update = live.get()
+            cancel_button.config(
+                text=self.tr("btn_close") if live.get() else self.tr("search_cancel")
+            )
+
+        def clear_terms():
+            nonlocal updating
+            updating = True
+            try:
+                for var in terms.values():
+                    var.set("")
+            finally:
+                updating = False
+            refresh_live()
+
+        for var in terms.values():
+            var.trace_add("write", refresh_live)
+        mode.trace_add("write", refresh_live)
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill=tk.X, pady=(8, 0))
+        ttk.Button(buttons, text=self.tr("search_apply"), command=apply).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
+        cancel_button = ttk.Button(
+            buttons,
+            text=self.tr("btn_close") if live.get() else self.tr("search_cancel"),
+            command=dialog.destroy,
+        )
+        cancel_button.pack(side=tk.LEFT)
+        ttk.Button(
+            buttons,
+            text=self.tr("search_clear_terms"),
+            command=clear_terms,
+        ).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Checkbutton(
+            buttons,
+            text=self.tr("search_update"),
+            variable=live,
+            command=toggle_live,
+        ).pack(side=tk.LEFT, padx=(6, 0))
+
+    def _matches_search(self, item, query, fields=None):
+        if fields is None:
+            fields = self.search_fields
+        msg = item["message"]
+        for field, header in (
+            ("subject", "Subject"), ("sender", "From"), ("to", "To"), ("cc", "Cc")
+        ):
+            if field in fields:
+                values = msg.get_all(header, [])
+                if not values and field == "subject":
+                    values = [self.tr("no_subject")]
+                elif not values and field == "sender":
+                    values = [self.tr("unknown_sender")]
+                if any(query in str(value).casefold() for value in values):
+                    return True
+        if "filename" in fields and query in item["path"].name.casefold():
+            return True
+        if "attachments" in fields:
+            attachments = self._extract_attachments_from_message(msg)
+            if any(query in att["filename"].casefold() for att in attachments):
+                return True
+        if "body" in fields:
+            for part in msg.walk():
+                if (part.is_multipart() or part.get_filename()
+                        or part.get_content_disposition() == "attachment"):
+                    continue
+                content_type = part.get_content_type()
+                if content_type not in ("text/plain", "text/html"):
+                    continue
+                content = part.get_content()
+                if not isinstance(content, str):
+                    continue
+                if content_type == "text/html":
+                    stripper = HTMLStripper()
+                    stripper.feed(content)
+                    content = stripper.get_text()
+                elif "begin " in content:
+                    content, _ = decode_uuencode_blocks(content)
+                if query in content.casefold():
+                    return True
+        return False
+
     def _refresh_list_labels(self):
         selected = set(self._selected_indexes())
         self.message_listbox.delete(0, tk.END)
         self._visible_indexes = []
         query = self.search_var.get().strip().casefold()
+        advanced = {
+            field: value.casefold() for field, value in self.advanced_search.items()
+        }
         for idx, item in enumerate(self.messages):
             msg = item["message"]
             mark = "* " if item["edited"] else ""
             subject = msg.get("Subject", self.tr("no_subject"))
             sender = msg.get("From", self.tr("unknown_sender"))
-            if query and query not in str(subject).casefold() and query not in str(sender).casefold():
+            if query and not self._matches_search(item, query):
+                continue
+            matches = (
+                self._matches_search(item, term, {field})
+                for field, term in advanced.items()
+            )
+            if advanced and not (
+                all(matches) if self.advanced_search_mode == "all" else any(matches)
+            ):
                 continue
             row = len(self._visible_indexes)
             self._visible_indexes.append(idx)
@@ -1113,6 +1333,7 @@ class EmlEditorApp:
     def _set_body_readonly_mode(self):
         self.edit_body_var.set(False)
         self.search_entry.config(state=tk.NORMAL)
+        self.search_settings_btn.config(state=tk.NORMAL)
         self.body_text.config(state=tk.DISABLED, background="SystemWindow")
         self.apply_body_btn.config(state=tk.DISABLED)
         self.cancel_body_btn.config(state=tk.DISABLED)
@@ -1127,6 +1348,7 @@ class EmlEditorApp:
 
         if self.edit_body_var.get():
             self.search_entry.config(state=tk.DISABLED)
+            self.search_settings_btn.config(state=tk.DISABLED)
             self.add_attachments_btn.config(state=tk.DISABLED)
             editable_text = self.current_text
             if not editable_text and self.current_html:
